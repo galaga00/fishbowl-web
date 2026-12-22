@@ -22,11 +22,11 @@ export function VersionSelector({ version, busy, onChange }: {
   return (
     <section className="card version-selector stack" aria-label="Game version">
       <div className="version-heading">
-        <strong>Version: {GAME_VERSIONS[version].title}</strong>
+        <strong><span aria-label="Selected game version">{GAME_VERSIONS[version].title}</span></strong>
         <button ref={toggle} className="button secondary compact-button" type="button"
           aria-label={expanded ? "Close version choices" : "Change game version"}
           aria-expanded={expanded} aria-controls="version-choices" disabled={busy}
-          onClick={() => setExpanded(!expanded)}>{expanded ? "Close" : "Change"}</button>
+          onClick={() => setExpanded(!expanded)}>{expanded ? "Close" : "Change version"}</button>
       </div>
       {expanded ? (
         <div id="version-choices" className="version-choices" role="group" aria-label="Choose a game version">

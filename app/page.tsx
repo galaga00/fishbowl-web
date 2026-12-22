@@ -8,8 +8,9 @@ import { useRouter } from "next/navigation";
 import { ASSETS } from "@/lib/assets";
 import { trackAnalyticsEvent } from "@/lib/analytics";
 import { CONFETTI_PIECES } from "@/lib/confetti";
-import { createGame, joinGame } from "@/lib/game-api";
-import { getPlayerStorageKey, normalizeCode } from "@/lib/game-utils";
+import { useCreateGame } from "./use-create-game";
+import { joinGame, loadSnapshot } from "@/lib/game-api";
+import { normalizeCode } from "@/lib/game-utils";
 
 const titleLetters = Array.from("Fish Bowl");
 const howToPages = [
@@ -24,50 +25,51 @@ const howToPages = [
 export default function Home() {
   const router = useRouter();
   const [interactive, setInteractive] = useState(false);
-  const [lastGameId, setLastGameId] = useState<string | null>(null);
+  const { create, creating, createError, clearCreateError } = useCreateGame("home_create");
+  const [recent, setRecent] = useState<{ id: string; code: string; status: string } | "checking" | "unavailable" | null>(null);
   useEffect(() => {
     setInteractive(true);
     const saved = localStorage.getItem(LAST_GAME_KEY);
-    if (saved && getSessionToken(saved)) setLastGameId(saved);
+    if (!saved || !getSessionToken(saved)) return;
+    // Reserve the last-room slot before enabling the buttons. A slow
+    // verification must not shift Join Game under a tap on Create Game.
+    setRecent("checking");
+    let cancelled = false;
+    // A saved id alone doesn't tell us if the room still exists or is playable.
+    loadSnapshot(saved).then(({ game, viewer_player_id }) => {
+      if (cancelled) return;
+      if (!viewer_player_id) {
+        setRecent("unavailable");
+        return;
+      }
+      const status = {
+        setup: "Setup", lobby: "Lobby", ready: "Ready", playing: "Playing",
+        paused: "Paused", finished: "Final scores"
+      }[game.phase];
+      setRecent({ id: game.id, code: game.code, status });
+    }).catch(() => {
+      if (!cancelled) setRecent("unavailable");
+    });
+    return () => { cancelled = true; };
   }, []);
   const [mode, setMode] = useState<"menu" | "join" | "howTo">("menu");
   const [howToIndex, setHowToIndex] = useState(0);
   const [playerName, setPlayerName] = useState("");
   const [joinCode, setJoinCode] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [joining, setJoining] = useState(false);
+  const busy = joining || creating;
   const [error, setError] = useState("");
   const isFinalHowToPage = mode === "howTo" && howToIndex === howToPages.length - 1;
   const currentHowToPage = howToPages[howToIndex];
   const roundTitleMatch = currentHowToPage.title?.match(/^Round (\d+)$/);
 
-  async function handleCreate() {
-    setBusy(true);
-    setError("");
-    try {
-      const { game, player } = await createGame("Host");
-      localStorage.setItem(getPlayerStorageKey(game.id), player.id);
-      trackAnalyticsEvent({
-        eventName: "game_created",
-        gameId: game.id,
-        playerId: player.id,
-        phase: game.phase,
-        metadata: { source: "home_create" }
-      });
-      router.push(`/game/${game.id}`);
-    } catch (createError) {
-      setError(readableGameError(createError));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleJoin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setBusy(true);
+    if (busy || joinCode.length !== 5) return;
+    setJoining(true);
     setError("");
     try {
       const { game, player } = await joinGame(normalizeCode(joinCode), playerName);
-      localStorage.setItem(getPlayerStorageKey(game.id), player.id);
       trackAnalyticsEvent({
         eventName: "player_joined",
         gameId: game.id,
@@ -78,8 +80,7 @@ export default function Home() {
       router.push(`/game/${game.id}`);
     } catch (joinError) {
       setError(readableGameError(joinError));
-    } finally {
-      setBusy(false);
+      setJoining(false);
     }
   }
 
@@ -193,17 +194,18 @@ export default function Home() {
         )}
 
         <div className="home-action-panel">
-          {mode === "menu" && lastGameId ? <Link className="button secondary continue-game" href={`/game/${lastGameId}`}>Continue my game</Link> : null}
           {mode === "join" ? (
             <form className="home-join-form" onSubmit={handleJoin}>
+              <h2>Join a game</h2>
               <div className="field">
                 <label htmlFor="joinName">Your name</label>
                 <input
                   className="input"
                   id="joinName"
+                  maxLength={60}
                   value={playerName}
                   onChange={(event) => setPlayerName(event.target.value)}
-                  placeholder="Jordan"
+                  placeholder="Optional"
                   autoComplete="name"
                 />
               </div>
@@ -213,18 +215,24 @@ export default function Home() {
                   className="input"
                   id="joinCode"
                   value={joinCode}
-                  onChange={(event) => setJoinCode(normalizeCode(event.target.value))}
+                  onChange={(event) => { setJoinCode(normalizeCode(event.target.value)); setError(""); }}
+                  aria-describedby="join-hint"
+                  autoComplete="off"
+                  spellCheck={false}
                   placeholder="ABCDE"
                   inputMode="text"
                   autoCapitalize="characters"
                 />
+                <span className="muted" id="join-hint">{joinCode.length > 5
+                  ? "That code is too long. Use just the 5 characters on the host’s screen."
+                  : "Enter the 5 characters on the host’s screen."}</span>
               </div>
               <div className="home-button-grid">
-                <button className="button secondary" type="button" disabled={busy} onClick={() => setMode("menu")}>
+                <button className="button secondary" type="button" disabled={busy} onClick={() => { setMode("menu"); setError(""); }}>
                   Back
                 </button>
-                <button className="button accent" disabled={busy || normalizeCode(joinCode).length < 4}>
-                  Join Game
+                <button className="button accent" disabled={busy || joinCode.length !== 5}>
+                  {joining ? "Joining…" : "Join Game"}
                 </button>
               </div>
             </form>
@@ -268,21 +276,34 @@ export default function Home() {
             </div>
           ) : (
             <div className="home-button-grid">
-              <button className="button accent" disabled={busy || !interactive} type="button" onClick={handleCreate}>
-                Create Game
+              <button className="button accent" disabled={busy || !interactive} type="button" onClick={create}
+                aria-describedby="create-hint">
+                {creating ? "Creating room…" : "Create Game"}
+                <span id="create-hint" aria-hidden="true">New group · New room code</span>
               </button>
-              <button className="button" disabled={busy || !interactive} type="button" onClick={() => setMode("join")}>
+              <button className="button" disabled={busy || !interactive} type="button" onClick={() => { clearCreateError(); setMode("join"); }}>
                 Join Game
               </button>
-              <button className="button secondary" disabled={busy || !interactive} type="button" onClick={() => setMode("howTo")}>
+              <button className="button secondary" disabled={busy || !interactive} type="button" onClick={() => { clearCreateError(); setMode("howTo"); }}>
                 How to Play
               </button>
+              {recent && (typeof recent === "string" || busy) ? (
+                <div role="status" className="button continue-game recent-status">
+                  {recent === "unavailable" ? "Last game unavailable" : busy ? "Opening a room…" : "Checking last game…"}
+                  <span>Saved on this browser</span>
+                </div>
+              ) : recent ? (
+                <Link className="button continue-game" href={`/game/${recent.id}`} aria-describedby="recent-room">
+                  {recent.status === "Final scores" ? "View last game" : "Continue my game"}
+                  <span id="recent-room" aria-hidden="true">{recent.code} · {recent.status}</span>
+                </Link>
+              ) : null}
             </div>
           )}
 
-          {error ? (
+          {error || createError ? (
             <p className="notice" role="alert">
-              {error}
+              {error || createError}
             </p>
           ) : null}
         </div>

@@ -67,7 +67,7 @@ Open the host browser on the Mac at `http://localhost:3000`. Find your Mac LAN I
 
 Suggested test flow:
 
-1. Mac browser creates the game as host.
+1. Mac browser opens the LAN address and creates the game as host so the QR code works on other devices.
 2. Phone joins with the short code or QR link.
 3. iPad or incognito windows join as extra players.
 4. Each player submits one or more prompts.
@@ -90,7 +90,7 @@ Run the E2E suite:
 npm run test:e2e
 ```
 
-The Playwright config starts `npm run dev` for you at `http://127.0.0.1:3000`, reuses an already-running local server when available, and stores screenshots/traces only when a test fails. The 32-test suite covers the full game loop, multiplayer realtime, private sessions/cards, recovery, setup capacity, quick start, server deadlines, pause/undo, fresh rematches and responsive turn controls. Foundation UI tests also save layout screenshots.
+The Playwright config starts `npm run dev` for you at `http://127.0.0.1:3000`, reuses an already-running local server when available, and stores screenshots/traces only when a test fails. The suite covers the full game loop, multiplayer realtime, private sessions/cards, recovery, setup capacity, quick start, server deadlines, pause/undo, fresh rematches and responsive turn controls. Foundation UI tests also save layout screenshots.
 
 Useful variants:
 
@@ -217,7 +217,7 @@ Included:
 - Active player sees one prompt and can mark Correct, Skip, or End turn.
 - Score, turn state, and prompt state persist in Convex.
 - Phone refresh keeps the private player session; a recovery code can restore it on another browser.
-- Quick Start presets, validated custom setup, three rounds, pause/undo, score correction, and same/fresh-bowl rematches.
+- Quick Start presets, validated custom setup, three rounds, pause/undo, score correction, and same/fresh-bowl rematches. See [New groups and rematches](docs/GAME_VERSIONS.md#new-groups-and-rematches) for starting over with a different roster.
 - Convex enforces host and clue-giver permissions, private cards and turn deadlines.
 
 Not included yet:

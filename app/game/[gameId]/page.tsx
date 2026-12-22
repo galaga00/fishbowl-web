@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, FormEvent } from "react";
-import { getSessionToken, saveSession, readableGameError } from "@/lib/player-session";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { getSessionToken, saveSession, readableGameError, LAST_GAME_KEY } from "@/lib/player-session";
 import { CategoryVoteLobby } from "@/app/category-vote-lobby";
 import { usesCategoryVote } from "@/lib/category-vote";
 import { QuickStart } from "@/app/quick-start";
@@ -10,7 +10,9 @@ import { SetupChoice, type SetupPath } from "@/app/setup-choice";
 import { VersionSelector } from "@/app/version-selector";
 import { GAME_VERSIONS, resolveGameVersion } from "@/lib/game-versions";
 import { useQuery } from "convex/react";
-import Image from "next/image";
+import { InvitePlayers } from "@/app/invite-players";
+import { RoomDialog } from "@/app/room-dialog";
+import { useCreateGame } from "@/app/use-create-game";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { api } from "@/convex/_generated/api";
@@ -89,10 +91,16 @@ type ActionResult = boolean | void | Promise<boolean | void>;
 
 export default function GamePage() {
   const params = useParams<{ gameId: string }>();
-  const gameId = params.gameId;
+  return <Room key={params.gameId} gameId={params.gameId} />;
+}
+
+function Room({ gameId }: { gameId: string }) {
+  const { create, creating, createError, clearCreateError } = useCreateGame("new_group");
+  const [newGroupOpen, setNewGroupOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<GameSnapshot | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [clockOffset, setClockOffset] = useState(0);
+  const [startingQuick, setStartingQuick] = useState(false);
   const [editingSetup, setEditingSetup] = useState(false);
   const [setupPath, setSetupPath] = useState<SetupPath | null>(null);
   const [confirmation, setConfirmation] = useState<{ title: string; body: string; label: string; action: () => Promise<void> } | null>(null);
@@ -122,7 +130,8 @@ export default function GamePage() {
   const [passAndPlayPlayers, setPassAndPlayPlayers] = useState<PassAndPlaySetupPlayer[]>(
     Array.from({ length: 4 }, (_, index) => ({ name: `Player ${index + 1}`, teamIndex: index % DEFAULT_TEAM_COUNT }))
   );
-  const [busy, setBusy] = useState(false);
+  const [saving, setBusy] = useState(false);
+  const busy = saving || creating || startingQuick;
   const [error, setError] = useState("");
   const actionInFlightRef = useRef(false);
   const refreshRequestIdRef = useRef(0);
@@ -153,9 +162,22 @@ export default function GamePage() {
     if (liveSnapshot) setSnapshot((current) => !current || (liveSnapshot.server_now ?? 0) >= (current.server_now ?? 0) ? liveSnapshot : current);
   }, [liveSnapshot]);
 
+  // The same URL hosts every phase. Don't carry a long lobby or setup
+  // form's scroll position into the invite, next turn, or results.
+  const phase = startingQuick ? "starting" : snapshot?.game.phase;
+  const viewerId = snapshot?.viewer_player_id;
+  useLayoutEffect(() => {
+    if (!phase) return;
+    window.scrollTo(0, 0);
+  }, [phase, editingSetup, viewerId]);
+
   useEffect(() => {
-    if (confirmation) document.getElementById("confirmation-title")?.scrollIntoView({ block: "center" });
-  }, [confirmation]);
+    if (viewerId) localStorage.setItem(LAST_GAME_KEY, gameId);
+  }, [gameId, viewerId]);
+
+  useEffect(() => {
+    if (error && !confirmation) document.getElementById("room-error")?.scrollIntoView({ block: "nearest" });
+  }, [error, confirmation]);
 
   const me = useMemo(() => {
     if (!snapshot?.viewer_player_id) return null;
@@ -437,88 +459,42 @@ export default function GamePage() {
   const gameVersion = resolveGameVersion(snapshot.game.game_version);
   const promptProgress = getPromptProgress(snapshot);
   const joinUrl = typeof window === "undefined" ? "" : `${window.location.origin}/game/${snapshot.game.id}`;
-  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=192x192&data=${encodeURIComponent(joinUrl)}`;
-  const shareText = `Join my Fish Bowl game: ${joinUrl}`;
-  const prioritizePlay = snapshot.game.phase === "ready" || snapshot.game.phase === "playing" || snapshot.game.phase === "paused";
-  const prioritizePrimaryTask = prioritizePlay || (!isHost && (!me || snapshot.game.phase === "lobby"));
-
-  async function handleShareJoinLink() {
-    if (navigator.share) {
-      await navigator.share({
-        title: "Join my Fish Bowl game",
-        text: shareText,
-        url: joinUrl
-      });
-      return;
-    }
-
-    window.location.href = `sms:?&body=${encodeURIComponent(shareText)}`;
-  }
+  const inTurn = phase === "ready" || phase === "playing" || phase === "paused";
+  const canInvite = isHost && phase === "lobby" && !editingSetup && !isPassAndPlay(snapshot) && snapshot.categoryVote?.status !== "voting";
+  const canSwitch = isHost && !editingSetup && (phase === "lobby" || inTurn);
+  const code = snapshot.game.code;
 
   return (
-    <main className={`${prioritizePrimaryTask ? "shell play-priority-shell" : "shell"} game-${gameVersion}`}>
+    <main className={`shell room-shell game-${gameVersion}`}>
       <header className="topbar">
         <div className="brand">
           <strong>Fish Bowl</strong>
-          <span className="eyebrow">Host: {host?.name ?? "loading"}</span>
-          {isHost ? <span className="muted tiny" aria-label="Selected game version">{GAME_VERSIONS[gameVersion].title}</span> : null}
+          {isHost ? (
+            <span className="eyebrow">{canInvite ? "You’re hosting" : <>Room <b className="code">{code}</b></>}</span>
+          ) : <span className="eyebrow">{host ? `Host · ${host.name}` : `Room ${code}`}</span>}
         </div>
-        <Link className="button secondary" href="/">
-          Home
-        </Link>
+        <nav aria-label="Room">
+          {canSwitch && <button className="button secondary" disabled={busy} onClick={() => { setError(""); setNewGroupOpen(true); }}>New group</button>}
+          <Link className="button secondary" href="/">Home</Link>
+        </nav>
       </header>
 
-      <section className="status-panel stack">
-        <div className="button-row">
-          <div>
-            <span className="muted tiny">Join code</span>
-            <div className="code">{snapshot.game.code}</div>
-          </div>
-          <div>
-            <span className="muted tiny">Status</span>
-            <p className="muted">
-              {snapshot.game.phase === "setup"
-                ? "Host setup"
-                : snapshot.game.phase === "lobby"
-                  ? usesCategoryVote(snapshot.game) ? snapshot.categoryVote?.status === "complete" ? "Bowl ready" : snapshot.categoryVote?.status === "voting" ? "Voting on categories" : "Waiting to vote" : "Collecting prompts"
-                  : `${getRoundName(snapshot.game.round_number)} - ${snapshot.game.phase}`}
-            </p>
-          </div>
-        </div>
-        {isHost && snapshot.game.phase === "lobby" && !isPassAndPlay(snapshot) && snapshot.categoryVote?.status !== "voting" ? (
-          <div className="split">
-            <Image className="qr" src={qrUrl} alt="QR code for joining this game" width={164} height={164} unoptimized />
-            <div className="stack">
-              <span className="muted tiny">Join link</span>
-              <a className="input tiny" href={joinUrl}>
-                {joinUrl}
-              </a>
-              <div className="button-row">
-                <button className="button accent" type="button" onClick={handleShareJoinLink}>
-                  Share
-                </button>
-                <a className="button secondary" href={`sms:?&body=${encodeURIComponent(shareText)}`}>
-                  Text
-                </a>
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </section>
-
-      {error ? <p className="notice" role="alert">{error}</p> : null}
-      {confirmation ? (
-        <section className="card confirmation-panel stack" role="alertdialog" aria-labelledby="confirmation-title" aria-describedby="confirmation-body">
-          <h2 id="confirmation-title">{confirmation.title}</h2>
-          <p id="confirmation-body">{confirmation.body}</p>
-          <div className="button-row">
-            <button autoFocus className="button secondary" disabled={busy} onClick={() => setConfirmation(null)}>Cancel</button>
-            <button className="button accent" disabled={busy} onClick={async () => { if (await runAction(confirmation.action)) setConfirmation(null); }}>{confirmation.label}</button>
-          </div>
-        </section>
+      {canInvite && <InvitePlayers code={code} url={joinUrl} count={snapshot.players.length} expected={snapshot.game.expected_players} />}
+      {error && !confirmation && <p className="notice" id="room-error" role="alert">{error}</p>}
+      {newGroupOpen ? (
+        <RoomDialog title="Start with a new group?"
+          body={`You’ll be the first player in a new room with a new code. Room ${code} keeps its players, cards and scores.${phase === "playing" ? " The current timer will keep running." : ""} Use Back to return here.`}
+          label={creating ? "Creating room…" : "Create new room"} busy={busy} error={createError}
+          onCancel={() => { setNewGroupOpen(false); clearCreateError(); }} onConfirm={create} />
+      ) : confirmation ? (
+        <RoomDialog {...confirmation} busy={busy} error={error}
+          onCancel={() => { setConfirmation(null); setError(""); }}
+          onConfirm={async () => { if (await runAction(confirmation.action)) setConfirmation(null); }} />
       ) : null}
       <div className="game-content">
-        {!me ? (
+        {startingQuick && snapshot.game.phase !== "setup" ? (
+          <section className="card" role="status">Preparing your bowl…</section>
+        ) : !me ? (
           <JoinThisGame
             snapshot={snapshot}
             onSubmit={handleJoin}
@@ -529,58 +505,60 @@ export default function GamePage() {
           />
         ) : snapshot.game.phase === "setup" || editingSetup ? (
           <div className="stack">
-          {isHost && snapshot.game.phase === "setup" ? <VersionSelector version={gameVersion} busy={busy} onChange={async (version) => {
-            const saved = await runAction(() => setGameVersion(gameId, version));
-            if (saved && version === "v2" && !promptCountEditedRef.current) {
-              setPromptsPerPlayer(suggestedPromptCountRef.current);
-            }
-            return saved;
-          }} /> : null}
-          {editingSetup ? <section className="notice stack"><p>Saving setup clears submitted prompts and drafted cards. Everyone will prepare the bowl again. Changing play mode may require players to rejoin.</p><button className="button secondary" disabled={busy} onClick={() => setEditingSetup(false)}>Cancel editing</button></section> : null}
-          {isHost && gameVersion === "v2" && !editingSetup ? <SetupChoice selected={setupPath} busy={busy} onSelect={setSetupPath} /> : null}
-          {isHost ? <div id="quick-setup" hidden={editingSetup || gameVersion !== "v2" || setupPath !== "quick"}>
-            <QuickStart gameId={gameId} disabled={busy || editingSetup || gameVersion !== "v2" || setupPath !== "quick"} onComplete={refresh} onBusyChange={setBusy} />
-          </div> : null}
-          <div id="custom-setup" hidden={isHost && !editingSetup && gameVersion === "v2" && setupPath !== "custom"}>
-          <Setup
-            busy={busy}
-            isHost={isHost}
-            showPromptEstimate={gameVersion === "v2"}
-            deckSelection={deckSelection} setDeckSelection={setDeckSelection}
-            voteCardCount={voteCardCount} setVoteCardCount={setVoteCardCount}
-            voteCategoryCount={voteCategoryCount} setVoteCategoryCount={setVoteCategoryCount}
-            promptsPerPlayer={promptsPerPlayer}
-            setPromptsPerPlayer={handlePromptCountChange}
-            turnDurationSeconds={turnDurationSeconds}
-            setTurnDurationSeconds={setTurnDurationSeconds}
-            cardsDealtPerPlayer={cardsDealtPerPlayer}
-            setCardsDealtPerPlayer={setCardsDealtPerPlayer}
-            cardsKeptPerPlayer={cardsKeptPerPlayer}
-            setCardsKeptPerPlayer={setCardsKeptPerPlayer}
-            teamCount={teamCount}
-            setTeamCount={handleTeamCountChange}
-            teamNames={teamNames}
-            setTeamNames={setTeamNames}
-            expectedPlayers={expectedPlayers}
-            setExpectedPlayers={handleExpectedPlayersChange}
-            teamAssignmentMode={teamAssignmentMode}
-            setTeamAssignmentMode={setTeamAssignmentMode}
-            promptMode={promptMode}
-            setPromptMode={setPromptMode}
-            promptCategories={promptCategories}
-            setPromptCategories={setPromptCategories}
-            playMode={playMode}
-            setPlayMode={handlePlayModeChange}
-            passAndPlayCardCount={passAndPlayCardCount}
-            setPassAndPlayCardCount={setPassAndPlayCardCount}
-            passAndPlayCategories={passAndPlayCategories}
-            setPassAndPlayCategories={setPassAndPlayCategories}
-            passAndPlayPlayers={passAndPlayPlayers}
-            setPassAndPlayPlayers={setPassAndPlayPlayers}
-            setPassAndPlayPlayerCount={handlePassAndPlayPlayerCountChange}
-            onSave={handleSetupSave}
-          />
-          </div>
+            {editingSetup ? <section className="notice stack"><p>Saving setup clears submitted prompts and drafted cards. Everyone will prepare the bowl again. Changing play mode may require players to rejoin.</p><button className="button secondary" disabled={busy} onClick={() => setEditingSetup(false)}>Cancel editing</button></section> : null}
+            {isHost && gameVersion === "v2" && !editingSetup ? <SetupChoice selected={setupPath} busy={busy} onSelect={setSetupPath} /> : null}
+            {isHost ? <div id="quick-setup" hidden={editingSetup || gameVersion !== "v2" || setupPath !== "quick"}>
+              <QuickStart gameId={gameId} disabled={busy || editingSetup || gameVersion !== "v2" || setupPath !== "quick"} onComplete={refresh} onBusyChange={setStartingQuick} onError={setError} />
+            </div> : null}
+            <div id="custom-setup" hidden={isHost && !editingSetup && gameVersion === "v2" && setupPath !== "custom"}>
+              <Setup
+                busy={busy}
+                isHost={isHost}
+                onBack={editingSetup ? () => setEditingSetup(false) : gameVersion === "v2" ? () => setSetupPath(null) : undefined}
+                editing={editingSetup}
+                showPromptEstimate={gameVersion === "v2"}
+                deckSelection={deckSelection} setDeckSelection={setDeckSelection}
+                voteCardCount={voteCardCount} setVoteCardCount={setVoteCardCount}
+                voteCategoryCount={voteCategoryCount} setVoteCategoryCount={setVoteCategoryCount}
+                promptsPerPlayer={promptsPerPlayer}
+                setPromptsPerPlayer={handlePromptCountChange}
+                turnDurationSeconds={turnDurationSeconds}
+                setTurnDurationSeconds={setTurnDurationSeconds}
+                cardsDealtPerPlayer={cardsDealtPerPlayer}
+                setCardsDealtPerPlayer={setCardsDealtPerPlayer}
+                cardsKeptPerPlayer={cardsKeptPerPlayer}
+                setCardsKeptPerPlayer={setCardsKeptPerPlayer}
+                teamCount={teamCount}
+                setTeamCount={handleTeamCountChange}
+                teamNames={teamNames}
+                setTeamNames={setTeamNames}
+                expectedPlayers={expectedPlayers}
+                setExpectedPlayers={handleExpectedPlayersChange}
+                teamAssignmentMode={teamAssignmentMode}
+                setTeamAssignmentMode={setTeamAssignmentMode}
+                promptMode={promptMode}
+                setPromptMode={setPromptMode}
+                promptCategories={promptCategories}
+                setPromptCategories={setPromptCategories}
+                playMode={playMode}
+                setPlayMode={handlePlayModeChange}
+                passAndPlayCardCount={passAndPlayCardCount}
+                setPassAndPlayCardCount={setPassAndPlayCardCount}
+                passAndPlayCategories={passAndPlayCategories}
+                setPassAndPlayCategories={setPassAndPlayCategories}
+                passAndPlayPlayers={passAndPlayPlayers}
+                setPassAndPlayPlayers={setPassAndPlayPlayers}
+                setPassAndPlayPlayerCount={handlePassAndPlayPlayerCountChange}
+                onSave={handleSetupSave}
+              />
+            </div>
+            {isHost && snapshot.game.phase === "setup" ? <VersionSelector version={gameVersion} busy={busy} onChange={async (version) => {
+              const saved = await runAction(() => setGameVersion(gameId, version));
+              if (saved && version === "v2" && !promptCountEditedRef.current) {
+                setPromptsPerPlayer(suggestedPromptCountRef.current);
+              }
+              return saved;
+            }} /> : null}
           </div>
         ) : snapshot.game.phase === "lobby" && usesCategoryVote(snapshot.game) ? (
           <CategoryVoteLobby snapshot={snapshot} me={me} busy={busy}
@@ -631,6 +609,15 @@ export default function GamePage() {
           />
         ) : (
           <Play
+            newGroup={isHost ? (
+              <div className="new-group-action stack">
+                <button className="button accent" disabled={busy} onClick={create} aria-describedby="new-group-hint">
+                  {creating ? "Creating room…" : "New group"}
+                </button>
+                <p className="muted" id="new-group-hint">New room code, new players. These scores stay here.</p>
+                {createError ? <p className="notice" role="alert">{createError}</p> : null}
+              </div>
+            ) : null}
             clockOffset={clockOffset}
             onExpireTurn={async () => {
               try { const ended = await endTurn(snapshot, true); if (ended) await refresh(); return ended; }
@@ -705,17 +692,20 @@ export default function GamePage() {
             onRedoLastFive={() => setConfirmation({ title: "Redo recent prompts?", body: "Restore up to five prompts from this turn, reverse their points, and give the clue giver 15 seconds. The timer will stay paused until you resume.", label: "Redo prompts", action: () => redoLastFivePrompts(snapshot) })}
             onFinishGame={() => setConfirmation({ title: "End this game?", body: "Keep the scores and show the results now.", label: "End game now", action: () => finishGame(snapshot) })}
             onResetToLobby={() => setConfirmation({ title: "Return to the lobby?", body: "Reset scores and keep this bowl, players, and teams.", label: "Reset scores", action: () => resetToLobby(snapshot) })}
-            onFreshRematch={() => setConfirmation({ title: "Play again with a fresh bowl?", body: usesCategoryVote(snapshot.game) ? "Keep your players and teams. Vote on new categories and fill a fresh secret bowl." : snapshot.game.prompt_mode === "deck" ? "Keep your players, teams, and settings. Deal fresh cards, using unseen cards first. Small categories may need some repeats." : "Keep your players and teams. Clear scores and collect new prompts.", label: "Prepare new game", action: () => resetToLobby(snapshot, true) })}
+            onFreshRematch={() => setConfirmation({ title: "Play again with a fresh bowl?", body: usesCategoryVote(snapshot.game) ? "Keep your players and teams. Vote on new categories and fill a fresh secret bowl." : snapshot.game.prompt_mode === "deck" ? "Keep your players, teams, and settings. Deal fresh cards, using unseen cards first. Small categories may need some repeats." : "Keep your players and teams. Clear scores and collect new prompts.", label: "Start rematch", action: () => resetToLobby(snapshot, true) })}
           />
         )}
       </div>
 
+      {isHost && phase !== "setup" && <span className="muted tiny version-label" aria-label="Selected game version">{GAME_VERSIONS[gameVersion].title}</span>}
       {me && sessionToken ? <details className="card recovery-details"><summary>Your recovery code</summary><p className="muted">Your seat is saved on this browser. Keep this code private; use it to rejoin this room on another device.</p><input className="input recovery-code" aria-label="Your private recovery code" value={sessionToken} readOnly onFocus={(event) => event.target.select()} /></details> : null}
     </main>
   );
 }
 
 function Setup({
+  onBack,
+  editing,
   busy,
   isHost,
   showPromptEstimate,
@@ -753,6 +743,8 @@ function Setup({
 }: {
   busy: boolean;
   isHost: boolean;
+  onBack?: () => void;
+  editing: boolean;
   showPromptEstimate: boolean;
   deckSelection: "draft" | "vote"; setDeckSelection: (value: "draft" | "vote") => void;
   voteCardCount: number; setVoteCardCount: (value: number) => void;
@@ -789,6 +781,14 @@ function Setup({
   onSave: (event: FormEvent<HTMLFormElement>) => void;
 }) {
   const [setupStep, setSetupStep] = useState(0);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const previousStep = useRef(setupStep);
+  useLayoutEffect(() => {
+    if (previousStep.current === setupStep) return;
+    previousStep.current = setupStep;
+    heading.current?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }, [setupStep]);
   const voting = showPromptEstimate && promptMode === "deck" && playMode === "multi_device" && deckSelection === "vote";
   const selectedCategories = playMode === "pass_and_play" ? passAndPlayCategories : promptCategories;
   const capacity = useMemo(() => filterStarterDeckByCategories(selectedCategories).length, [selectedCategories]);
@@ -813,7 +813,7 @@ function Setup({
       <div className="setup-wizard-heading">
         <div>
           <span className="muted tiny">Step {setupStep + 1} of {stepLabels.length}</span>
-          <h2>{stepLabels[setupStep]}</h2>
+          <h2 ref={heading} tabIndex={-1}>{stepLabels[setupStep]}</h2>
         </div>
         <div className="wizard-progress" aria-label="Setup progress">
           {stepLabels.map((label, index) => (
@@ -823,8 +823,9 @@ function Setup({
               className={index === setupStep ? "wizard-dot active" : index < setupStep ? "wizard-dot complete" : "wizard-dot"}
               key={label}
               type="button"
+              disabled={busy}
               onClick={() => setSetupStep(index)}
-            />
+            >{index + 1}</button>
           ))}
         </div>
       </div>
@@ -834,12 +835,12 @@ function Setup({
           <div className="field">
             <label>Play mode</label>
             <div className="segmented">
-              <button className={playMode === "multi_device" ? "segment active" : "segment"} type="button" onClick={() => setPlayMode("multi_device")}>
+              <button aria-pressed={playMode === "multi_device"} className={playMode === "multi_device" ? "segment active" : "segment"} type="button" onClick={() => setPlayMode("multi_device")}>
                 <strong>Everyone joins</strong>
                 <span>Players use their own phones.</span>
               </button>
               <button
-                className={playMode === "pass_and_play" ? "segment active" : "segment"}
+                aria-pressed={playMode === "pass_and_play"} className={playMode === "pass_and_play" ? "segment active" : "segment"}
                 type="button"
                 onClick={() => {
                   setPlayMode("pass_and_play");
@@ -855,7 +856,7 @@ function Setup({
             <label>Turn timer</label>
             <div className="segmented">
               {TURN_DURATION_OPTIONS.map((seconds) => (
-                <button className={turnDurationSeconds === seconds ? "segment active" : "segment"} type="button" key={seconds} onClick={() => setTurnDurationSeconds(seconds)}>
+                <button aria-pressed={turnDurationSeconds === seconds} className={turnDurationSeconds === seconds ? "segment active" : "segment"} type="button" key={seconds} onClick={() => setTurnDurationSeconds(seconds)}>
                   {seconds}s
                 </button>
               ))}
@@ -864,7 +865,8 @@ function Setup({
           {playMode === "multi_device" ? (
             <div className="field">
               <label htmlFor="expectedPlayers">Expected players</label>
-              <input className="input" id="expectedPlayers" inputMode="numeric" min={1} max={200} pattern="[0-9]*" type="text" value={expectedPlayers} onChange={(event) => setExpectedPlayers(event.target.value.replace(/\D/g, ""))} placeholder="Optional" />
+              <span className="muted" id="expected-hint">Include yourself. You’ll share the code in the lobby.</span>
+              <input className="input" id="expectedPlayers" aria-describedby="expected-hint" inputMode="numeric" min={1} max={200} pattern="[0-9]*" type="text" value={expectedPlayers} onChange={(event) => setExpectedPlayers(event.target.value.replace(/\D/g, ""))} placeholder="Optional" />
             </div>
           ) : null}
         </div>
@@ -895,19 +897,19 @@ function Setup({
             <div className="field">
               <label>Prompt mode</label>
               <div className="segmented">
-                <button className={promptMode === "free" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("free")}>
+                <button aria-pressed={promptMode === "free"} className={promptMode === "free" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("free")}>
                   <strong>Anything goes</strong>
                   <span>Players write their own prompts.</span>
                 </button>
-                <button className={promptMode === "category" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("category")}>
+                <button aria-pressed={promptMode === "category"} className={promptMode === "category" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("category")}>
                   <strong>Category prompts</strong>
                   <span>Players write from assigned categories.</span>
                 </button>
-                <button className={promptMode === "deck" && !voting ? "segment active" : "segment"} type="button" onClick={() => { setPromptMode("deck"); setDeckSelection("draft"); }}>
+                <button aria-pressed={promptMode === "deck" && !voting} className={promptMode === "deck" && !voting ? "segment active" : "segment"} type="button" onClick={() => { setPromptMode("deck"); setDeckSelection("draft"); }}>
                   <strong>Deck draft</strong>
                   <span>Players choose cards from a shared deck.</span>
                 </button>
-                {showPromptEstimate ? <button className={voting ? "segment active" : "segment"} type="button" onClick={() => { setPromptMode("deck"); setDeckSelection("vote"); }}>
+                {showPromptEstimate ? <button aria-pressed={voting} className={voting ? "segment active" : "segment"} type="button" onClick={() => { setPromptMode("deck"); setDeckSelection("vote"); }}>
                   <strong>Category vote</strong>
                   <span>Vote together. Built-in cards fill a secret bowl.</span>
                 </button> : null}
@@ -967,10 +969,10 @@ function Setup({
               <div className="field">
                 <label>Team assignment</label>
                 <div className="segmented">
-                  <button className={teamAssignmentMode === "auto" ? "segment active" : "segment"} type="button" onClick={() => setTeamAssignmentMode("auto")}>
+                  <button aria-pressed={teamAssignmentMode === "auto"} className={teamAssignmentMode === "auto" ? "segment active" : "segment"} type="button" onClick={() => setTeamAssignmentMode("auto")}>
                     Auto
                   </button>
-                  <button className={teamAssignmentMode === "choose" ? "segment active" : "segment"} type="button" onClick={() => setTeamAssignmentMode("choose")}>
+                  <button aria-pressed={teamAssignmentMode === "choose"} className={teamAssignmentMode === "choose" ? "segment active" : "segment"} type="button" onClick={() => setTeamAssignmentMode("choose")}>
                     Players choose
                   </button>
                 </div>
@@ -1029,13 +1031,16 @@ function Setup({
           <button className="button secondary" type="button" onClick={() => { if (playMode === "pass_and_play") setPassAndPlayCategories([MIXED_PASS_PLAY_CATEGORY]); else setPromptCategories([MIXED_PASS_PLAY_CATEGORY]); }}>Use Mixed categories</button>
         </div></> : null}
       </div> : null}
+      {isLastStep && <p className="muted">{editing ? "Saving clears the bowl for everyone." : playMode === "multi_device"
+        ? "Next, invite everyone by QR code or link. You’ll start the first turn when everyone is ready."
+        : "Next, check the teams on this phone. Nobody needs to join."}</p>}
       <div className="wizard-actions">
-        <button className="button secondary" disabled={isFirstStep || busy} type="button" onClick={() => setSetupStep((step) => Math.max(0, step - 1))}>
+        <button className="button secondary" disabled={(isFirstStep && !onBack) || busy} type="button" onClick={() => isFirstStep ? onBack?.() : setSetupStep(setupStep - 1)}>
           Back
         </button>
         {isLastStep ? (
           <button key="create-lobby" type="submit" className="button accent" disabled={busy || capacityError}>
-            Create lobby
+            {busy ? "Saving…" : editing ? "Save setup" : "Create lobby"}
           </button>
         ) : (
           <button key="next-step" className="button accent" disabled={busy || (setupStep === 1 && capacityError)} type="button" onClick={() => setSetupStep((step) => Math.min(stepLabels.length - 1, step + 1))}>
@@ -1105,15 +1110,15 @@ function PassAndPlaySetup({
           <div className="field">
             <label>Pass & Play prompts</label>
             <div className="segmented">
-              <button className={promptMode === "deck" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("deck")}>
+              <button aria-pressed={promptMode === "deck"} className={promptMode === "deck" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("deck")}>
                 <strong>Built-in deck</strong>
                 <span>Load cards automatically.</span>
               </button>
-              <button className={promptMode === "free" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("free")}>
+              <button aria-pressed={promptMode === "free"} className={promptMode === "free" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("free")}>
                 <strong>Write prompts</strong>
                 <span>Players make the deck together.</span>
               </button>
-              <button className={promptMode === "category" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("category")}>
+              <button aria-pressed={promptMode === "category"} className={promptMode === "category" ? "segment active" : "segment"} type="button" onClick={() => setPromptMode("category")}>
                 <strong>Category prompts</strong>
                 <span>Players write from assigned categories.</span>
               </button>
@@ -1380,7 +1385,9 @@ function JoinThisGame({ snapshot, onSubmit, name, setName, busy, onReclaimPlayer
       <h2>Join this game</h2><p className="muted">Enter your name. This browser will remember your seat.</p>
       <div className="field"><label htmlFor="name">Your name</label><input className="input" id="name" maxLength={60} required value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" /></div>
       <button className="button accent" disabled={busy}>Join</button>
-    </form> : <section className="card"><h2>{snapshot.game.phase === "setup" ? "Waiting for the host" : snapshot.game.play_mode === "pass_and_play" ? "Use the shared phone" : "This game has started"}</h2><p className="muted">Already playing? Recover your seat below, or return to the browser where you joined.</p></section>}
+    </form> : <section className="card stack"><h2>{snapshot.game.phase === "setup" ? "Waiting for the host" : snapshot.game.play_mode === "pass_and_play" ? "Use the shared phone" : snapshot.game.phase === "finished" ? "This game has finished" : "This game has started"}</h2><p className="muted">{snapshot.game.phase === "setup"
+      ? "When the lobby opens, you can join here. Keep this page open."
+      : "Already playing? Recover your seat below, or return to the browser where you joined."}</p></section>}
     <details className="card"><summary>Rejoin with a recovery code</summary><form className="stack" onSubmit={(event) => { event.preventDefault(); onReclaimPlayer(recoveryCode); }}><p className="muted">Use the private code saved from your original browser.</p><label htmlFor="recoveryCode">Recovery code</label><input className="input" id="recoveryCode" autoComplete="off" autoCapitalize="off" spellCheck={false} value={recoveryCode} onChange={(event) => setRecoveryCode(event.target.value)} /><button className="button secondary" disabled={busy || !recoveryCode.trim()}>Recover my seat</button></form></details>
   </div>;
 }
@@ -1429,11 +1436,8 @@ function Lobby({
   onStart: () => void;
 }) {
   const [confirmingStart, setConfirmingStart] = useState(false);
-  const [draftReadyToastVisible, setDraftReadyToastVisible] = useState(false);
-  const [promptReadyToastVisible, setPromptReadyToastVisible] = useState(false);
-  const [readyToastBottomOffset, setReadyToastBottomOffset] = useState(18);
+  useEffect(() => { setConfirmingStart(false); }, [snapshot.players.length]);
   const [selectedDraftOrder, setSelectedDraftOrder] = useState<string[]>([]);
-  const startGameButtonRef = useRef<HTMLButtonElement | null>(null);
   const myPromptCount = getPromptCountForPlayer(me.id, snapshot.prompts);
   const myDraftCards = useMemo(() => snapshot.draftCards.filter((card) => card.player_id === me.id), [me.id, snapshot.draftCards]);
   const selectedDraftIds = useMemo(() => myDraftCards.filter((card) => card.selected).map((card) => card.id), [myDraftCards]);
@@ -1469,18 +1473,22 @@ function Lobby({
   const promptIsReady = !isDeckDraft && !passAndPlay && submittedPromptCount >= requiredPromptCount;
   const allPlayersHaveTeams = snapshot.players.every((player) => Boolean(player.team_id));
   const canStart = promptProgress.isComplete && allPlayersHaveTeams;
-  const readyToastVisible = draftReadyToastVisible || promptReadyToastVisible;
-  const readyToastStyle =
-    isHost && readyToastVisible ? ({ "--ready-toast-bottom": `${readyToastBottomOffset}px` } as CSSProperties) : undefined;
   const progressLabel = passAndPlayDeck ? "Card deck" : isDeckDraft ? "Draft progress" : "Prompt progress";
   const teamBalanceWarning = getTeamBalanceWarning(snapshot);
   const startBlockMessage = getLobbyStartBlockMessage(snapshot, promptProgress);
-  const expectedPlayerWarning =
-    snapshot.game.expected_players && snapshot.players.length < snapshot.game.expected_players
-      ? `Are you sure? You set this game for ${snapshot.game.expected_players} players, but only ${snapshot.players.length} ${
-          snapshot.players.length === 1 ? "player is" : "players are"
-        } here. Missing players may not get into this round.`
-      : "";
+  const soloHost = !passAndPlay && snapshot.players.length === 1;
+  const expectedPlayerWarning = snapshot.game.expected_players && snapshot.players.length < snapshot.game.expected_players
+    ? `${snapshot.players.length} of ${snapshot.game.expected_players} expected players have joined. Joining closes when you start.`
+    : soloHost ? "Only you have joined. Starting now will close this game to other players." : "";
+
+  function startStatus() {
+    if (needsTeam) return "Choose your team below to get started.";
+    if (myPromptsLeft > 0 && !passAndPlayDeck) {
+      if (isDeckDraft) return `Pick ${myPromptsLeft} more ${myPromptsLeft === 1 ? "card" : "cards"} below.`;
+      return passAndPlay ? "Fill the shared bowl below." : "Everyone needs to submit prompts, including you.";
+    }
+    return startBlockMessage || expectedPlayerWarning || "Ready to play. Start when everyone is here.";
+  }
 
   useEffect(() => {
     setSelectedDraftOrder((currentOrder) => {
@@ -1492,57 +1500,28 @@ function Lobby({
     });
   }, [selectedDraftIds, selectedDraftSignature]);
 
-  useEffect(() => {
-    if (!draftIsReady || needsTeam) {
-      setDraftReadyToastVisible(false);
-      return;
-    }
-
-    setDraftReadyToastVisible(true);
-  }, [draftIsReady, needsTeam]);
-
-  useEffect(() => {
-    if (!promptIsReady || needsTeam) {
-      setPromptReadyToastVisible(false);
-      return;
-    }
-
-    setPromptReadyToastVisible(true);
-  }, [promptIsReady, needsTeam]);
-
-  useEffect(() => {
-    if (!isHost || !readyToastVisible) {
-      setReadyToastBottomOffset(18);
-      return;
-    }
-
-    function updateReadyToastOffset() {
-      const buttonRect = startGameButtonRef.current?.getBoundingClientRect();
-      if (!buttonRect || buttonRect.top >= window.innerHeight || buttonRect.bottom <= 0) {
-        setReadyToastBottomOffset(18);
-        return;
-      }
-
-      const offsetAboveStartButton = Math.ceil(window.innerHeight - buttonRect.top + 18);
-      const maxOffset = Math.max(18, window.innerHeight - 120);
-      setReadyToastBottomOffset(Math.min(Math.max(18, offsetAboveStartButton), maxOffset));
-    }
-
-    updateReadyToastOffset();
-    window.addEventListener("resize", updateReadyToastOffset);
-    window.addEventListener("scroll", updateReadyToastOffset, { passive: true });
-
-    return () => {
-      window.removeEventListener("resize", updateReadyToastOffset);
-      window.removeEventListener("scroll", updateReadyToastOffset);
-    };
-  }, [isHost, readyToastVisible, promptProgress.submittedTotal, promptProgress.requiredTotal, snapshot.players.length]);
-
   function handleStartClick() {
     if (startBlockMessage) return;
-    if (expectedPlayerWarning && !confirmingStart) { setConfirmingStart(true); return; }
+    if (expectedPlayerWarning) { setConfirmingStart(true); return; }
     onStart();
   }
+
+  const ownTaskDone = passAndPlay ? myPromptsLeft === 0 : draftIsReady || promptIsReady;
+  const startControls = useRef<HTMLElement>(null);
+  const wasDone = useRef(ownTaskDone);
+  useLayoutEffect(() => {
+    if (isHost && ownTaskDone && !wasDone.current) {
+      startControls.current?.scrollIntoView({ block: "nearest" });
+    }
+    wasDone.current = ownTaskDone;
+  }, [ownTaskDone, isHost]);
+
+  const readyNote = !needsTeam && (promptIsReady || draftIsReady) ? (
+    <div className={isHost ? "ready-toast" : "ready-toast player-ready"} role="status">
+      {isHost ? canStart ? "Your part is done. Start when everyone is here." : "You’re ready. Check the lobby for who’s left."
+        : "You're ready. Waiting for the host to start."}
+    </div>
+  ) : null;
 
   const playerTask = passAndPlayDeck ? (
     <section className="card stack">
@@ -1558,7 +1537,7 @@ function Lobby({
         {needsTeam
           ? "Choose a team first."
           : draftIsReady
-            ? "You're ready. Waiting for the host to start. Tap a picked card if you want to swap."
+            ? "Tap a picked card to swap it."
             : `Pick ${requiredDraftCount} cards for the shared deck. You have picked ${myDraftSelectedCount} of ${requiredDraftCount}.`}
       </p>
       <div className="draft-grid">
@@ -1581,66 +1560,59 @@ function Lobby({
           );
         })}
       </div>
-      {draftReadyToastVisible ? (
-        <div className="ready-toast" role="status" aria-live="polite" style={readyToastStyle}>
-          You&apos;re ready. Waiting for the host.
-        </div>
-      ) : null}
+      {readyNote}
     </section>
   ) : (
     <form className="card stack" onSubmit={onPromptSubmit}>
       <h2>Submit prompts</h2>
-      <p className={promptIsReady ? "task-callout success" : "task-callout"}>
-        {needsTeam
-          ? "Choose a team first."
-          : promptIsReady
-            ? "You're ready. Waiting for the host to start."
+      {readyNote}
+      {myPromptsLeft > 0 ? <>
+        <p className="task-callout">
+          {needsTeam
+            ? "Choose a team first."
             : passAndPlay
-            ? `Add prompts for the group. Shared prompts: ${snapshot.prompts.length} / ${sharedPromptTarget}.`
-            : `Add your prompts. You have ${myPromptsLeft} left.`}
-      </p>
-      {snapshot.game.prompt_mode === "category" ? (
-        <div className="stack">
-          {remainingCategories.map((category, index) => (
-            <div className="field category-field" key={`${category}-${index}`}>
-              <label htmlFor={`category-prompt-${index}`}>Write a prompt for</label>
-              <strong>{category}</strong>
-              <input
-                className="input"
-                id={`category-prompt-${index}`}
-                value={categoryPromptValues[index] ?? ""}
-                onChange={(event) => {
-                  const nextValues = [...categoryPromptValues];
-                  nextValues[index] = event.target.value;
-                  setCategoryPromptValues(nextValues);
-                }}
-                placeholder={category.includes(" ") ? "Your funny answer" : category}
-              />
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div className="field">
-          <label htmlFor="prompts">Prompts</label>
-          <textarea
-            className="textarea"
-            id="prompts"
-            value={promptText}
-            onChange={(event) => setPromptText(event.target.value)}
-            placeholder="Write anything you want, just make sure people can actually guess it!"
-          />
-        </div>
-      )}
-      <button className="button accent" disabled={busy || needsTeam || !canSubmitPrompts}>
-        {myPromptsLeft > 0
-          ? `Submit ${Math.min(myPromptsLeft, pendingPromptCount) || ""} prompt${Math.min(myPromptsLeft, pendingPromptCount) === 1 ? "" : "s"}`
-          : "All prompts submitted"}
-      </button>
-      {promptReadyToastVisible ? (
-        <div className="ready-toast" role="status" aria-live="polite" style={readyToastStyle}>
-          You&apos;re ready. Waiting for the host.
-        </div>
-      ) : null}
+              ? `Add prompts for the group. Shared prompts: ${snapshot.prompts.length} / ${sharedPromptTarget}.`
+              : `Add your prompts. You have ${myPromptsLeft} left.`}
+        </p>
+        {snapshot.game.prompt_mode === "category" ? (
+          <div className="stack">
+            {remainingCategories.map((category, index) => (
+              <div className="field category-field" key={`${category}-${index}`}>
+                <label htmlFor={`category-prompt-${index}`}>Write a prompt for</label>
+                <strong>{category}</strong>
+                <input
+                  className="input"
+                  id={`category-prompt-${index}`}
+                  value={categoryPromptValues[index] ?? ""}
+                  onChange={(event) => {
+                    const nextValues = [...categoryPromptValues];
+                    nextValues[index] = event.target.value;
+                    setCategoryPromptValues(nextValues);
+                  }}
+                  placeholder={category.includes(" ") ? "Your funny answer" : category}
+                />
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="field">
+            <label htmlFor="prompts">Prompts</label>
+            <span className="muted" id="prompt-hint">Write one idea per line. You can submit a few at a time.</span>
+            <textarea
+              className="textarea"
+              id="prompts"
+              value={promptText}
+              onChange={(event) => setPromptText(event.target.value)}
+              aria-describedby="prompt-hint"
+              placeholder={"Moon landing\nPizza oven\nTap dance"}
+            />
+          </div>
+        )}
+        {pendingPromptCount > myPromptsLeft && <p className="notice warning" role="status">Only {myPromptsLeft} left. Remove the extra lines before submitting.</p>}
+        <button className="button accent" disabled={busy || needsTeam || !canSubmitPrompts || pendingPromptCount > myPromptsLeft}>
+          {pendingPromptCount ? `Submit ${pendingPromptCount} prompt${pendingPromptCount === 1 ? "" : "s"}` : "Submit prompts"}
+        </button>
+      </> : passAndPlay ? <p className="task-callout success">All {sharedPromptTarget} prompts are in.</p> : null}
     </form>
   );
 
@@ -1675,30 +1647,31 @@ function Lobby({
 
   return (
     <div className="stack">
-      {!isHost ? playerTask : null}
-
-      <section className="card stack">
-        <h2>Lobby</h2>
-        <p className="muted">
-          {snapshot.game.expected_players
-            ? `Players: ${snapshot.players.length} / ${snapshot.game.expected_players}. `
-            : `${snapshot.players.length} players connected. `}
-          {progressLabel}: {promptProgress.submittedTotal} / {promptProgress.requiredTotal}.
-          {promptProgress.expectedTotal && promptProgress.expectedTotal !== promptProgress.requiredTotal
-            ? ` Expected total: ${promptProgress.expectedTotal}.`
-            : ""}
-        </p>
-        {passAndPlay ? <p className="notice warning">Pass & Play is on. Keep this phone with the host, then pass it to each active player when prompted.</p> : null}
-        {isHost && teamBalanceWarning ? <p className="notice warning">{teamBalanceWarning}</p> : null}
-        <TeamRosters snapshot={snapshot} me={me} isHost={isHost} busy={busy} onAssignPlayerToTeam={onAssignPlayerToTeam} />
-      </section>
+      {isHost && (
+        <section className="card lobby-start stack" ref={startControls} aria-label="Host controls">
+          <div className="button-row">
+            <button className="button accent" disabled={busy || !canStart} onClick={handleStartClick} aria-describedby="start-status">
+              Start game
+            </button>
+            {resolveGameVersion(snapshot.game.game_version) === "v2" && <button className="button secondary" disabled={busy} onClick={onEditSetup}>Edit setup</button>}
+          </div>
+          <p id="start-status" className="muted" role="status">
+            {startStatus()}
+          </p>
+          {confirmingStart && canStart && expectedPlayerWarning && (
+            <RoomDialog title={soloHost ? "Start alone?" : "Start with fewer players?"} body={expectedPlayerWarning}
+              label={soloHost ? "Start alone" : "Start with these players"} busy={busy} error=""
+              onCancel={() => setConfirmingStart(false)} onConfirm={() => { setConfirmingStart(false); onStart(); }} />
+          )}
+        </section>
+      )}
 
       {canSelfSwitchTeams ? (
         <section className="card stack">
           <h2>{needsTeam ? "Choose your team" : "Switch team"}</h2>
           <div className="team-choice-grid">
             {snapshot.teams.map((team) => (
-              <button className={me.team_id === team.id ? "team-choice selected" : "team-choice"} key={team.id} onClick={() => onChooseTeam(team.id)} disabled={busy || me.team_id === team.id}>
+              <button aria-pressed={me.team_id === team.id} className={me.team_id === team.id ? "team-choice selected" : "team-choice"} key={team.id} onClick={() => onChooseTeam(team.id)} disabled={busy || me.team_id === team.id}>
                 <strong>{team.name}</strong>
                 <span>{me.team_id === team.id ? "Your team" : `${getTeamRoster(team.id, snapshot.players).length} players`}</span>
               </button>
@@ -1707,55 +1680,46 @@ function Lobby({
         </section>
       ) : null}
 
+      {playerTask}
+
+      <section className="card stack">
+        <h2>Lobby</h2>
+        <p className="muted">
+          {snapshot.game.expected_players
+            ? `Players: ${snapshot.players.length} / ${snapshot.game.expected_players}. `
+            : `${snapshot.players.length} ${snapshot.players.length === 1 ? "player" : "players"} joined. `}
+          {progressLabel}: {promptProgress.submittedTotal} / {promptProgress.requiredTotal}.
+          {promptProgress.expectedTotal && promptProgress.expectedTotal !== promptProgress.requiredTotal
+            ? ` Expected total: ${promptProgress.expectedTotal}.`
+            : ""}
+        </p>
+        {passAndPlay ? <p className="muted">Pass & Play is on. Keep this phone with the host, then pass it to each active player when prompted.</p> : null}
+        {isHost && teamBalanceWarning ? <p className="notice warning">{teamBalanceWarning}</p> : null}
+        <TeamRosters snapshot={snapshot} me={me} isHost={isHost} busy={busy} onAssignPlayerToTeam={onAssignPlayerToTeam} />
+      </section>
+
       {!passAndPlay ? (
-        <form className="card stack" onSubmit={onNameSave}>
-          <h2>Your name</h2>
-          <div className="field">
-            <label htmlFor="rename">Name</label>
-            <input
-              className="input"
-              id="rename"
-              value={joinName}
-              placeholder={me.name}
-              onChange={(event) => setJoinName(event.target.value)}
-            />
-          </div>
-          <button className="button secondary" disabled={busy || !joinName.trim()}>
-            Save name
-          </button>
-        </form>
+        <details className="card rename-player">
+          <summary>Edit your name · {me.name}</summary>
+          <form className="stack" onSubmit={onNameSave}>
+            <div className="field">
+              <label htmlFor="rename">Name</label>
+              <input
+                className="input"
+                id="rename"
+                maxLength={60}
+                value={joinName}
+                placeholder={me.name}
+                onChange={(event) => setJoinName(event.target.value)}
+              />
+            </div>
+            <button className="button secondary" disabled={busy || !joinName.trim()}>
+              Save name
+            </button>
+          </form>
+        </details>
       ) : null}
 
-      {isHost ? playerTask : null}
-
-      {isHost ? (
-        <section className="card stack">
-          <h2>Host controls</h2>
-          <p className="muted">
-            Start when everyone reaches{" "}
-            {passAndPlayDeck
-              ? `${snapshot.game.pass_play_card_count} loaded cards`
-              : isDeckDraft
-                ? `${snapshot.game.cards_kept_per_player} / ${snapshot.game.cards_kept_per_player} cards`
-                : passAndPlay
-                  ? `${sharedPromptTarget} shared prompts`
-              : `${snapshot.game.prompts_per_player} / ${snapshot.game.prompts_per_player} prompts`}.
-            {!allPlayersHaveTeams ? " Everyone also needs a team." : ""}
-          </p>
-          <button className="button blue" disabled={busy || !canStart} onClick={handleStartClick} ref={startGameButtonRef}>
-            Start game
-          </button>
-          {startBlockMessage ? <p className="notice" role="status">{startBlockMessage}</p> : null}
-          {expectedPlayerWarning ? <p className="muted tiny">{expectedPlayerWarning}</p> : null}
-          {confirmingStart && canStart ? <div className="confirmation-panel stack" role="alertdialog" aria-label="Start with fewer players?"><p>Start with {snapshot.players.length} players? New players can join after this match.</p><div className="button-row"><button className="button secondary" disabled={busy} onClick={() => setConfirmingStart(false)}>Keep waiting</button><button className="button accent" disabled={busy} onClick={onStart}>Start with these players</button></div></div> : null}
-          {resolveGameVersion(snapshot.game.game_version) === "v2" ? <button className="button secondary" disabled={busy} onClick={onEditSetup}>Edit setup</button> : null}
-        </section>
-      ) : (
-        <section className="card">
-          <h2>Waiting for host</h2>
-          <p className="muted">You are all set once your {isDeckDraft ? "cards are picked" : "prompts are submitted"}.</p>
-        </section>
-      )}
     </div>
   );
 }
@@ -1931,6 +1895,7 @@ function PlayerLobbyRow({
 }
 
 function Play({
+  newGroup,
   snapshot,
   clockOffset,
   onExpireTurn,
@@ -1952,6 +1917,7 @@ function Play({
   onResetToLobby,
   onFreshRematch
 }: {
+  newGroup: React.ReactNode;
   snapshot: GameSnapshot;
   clockOffset: number;
   onExpireTurn: () => Promise<boolean>;
@@ -1987,6 +1953,7 @@ function Play({
   const isPaused = snapshot.game.phase === "paused";
   const canRedoLastFive = isPaused || (snapshot.game.phase === "ready" && snapshot.latestUndoableEvent?.action === "end_turn");
   const promptLabel = snapshot.game.prompt_mode === "deck" ? "card" : "prompt";
+  const showRoundIntro = snapshot.game.round_number > 1 && !snapshot.prompts.some(prompt => prompt.status === "correct");
   const isLastActivePrompt = isTurnRunning && Boolean(currentPrompt) && !snapshot.prompts.some((prompt) => prompt.status === "available");
 
   useEffect(() => {
@@ -2058,10 +2025,17 @@ function Play({
           <h2>Game finished</h2>
           <p className="muted">{snapshot.game.finish_reason === "host" ? "The host ended this game. Here are the final scores." : "All prompts were guessed through Charades."}</p>
           <div className="winner-callout">{getWinningTeams(snapshot.teams).map((team) => team.name).join(" + ")} {getWinningTeams(snapshot.teams).length > 1 ? "tie!" : "wins!"}</div>
-          {isHost ? (
-            improved ? <div className="stack"><button className="button accent" disabled={busy} onClick={onFreshRematch}>Play again · fresh bowl</button><button className="button secondary" disabled={busy} onClick={onResetToLobby}>Play again · same bowl</button></div>
-              : <button className="button secondary" disabled={busy} onClick={onResetToLobby}>Reset to lobby</button>
-          ) : null}
+          {isHost ? <>
+            {newGroup}
+            <div className="rematch-options stack">
+              <strong>Same group</strong>
+              <p className="muted">Keep players and teams. Reset scores.</p>
+              {improved ? <>
+                <button className="button" disabled={busy} onClick={onFreshRematch}>Play again · fresh bowl</button>
+                <button className="button secondary" disabled={busy} onClick={onResetToLobby}>Play again · same bowl</button>
+              </> : <button className="button secondary" disabled={busy} onClick={onResetToLobby}>Reset to lobby</button>}
+            </div>
+          </> : <p className="muted">Stay here for a rematch, or go Home to join another group.</p>}
         </section>
       </div>
     );
@@ -2071,24 +2045,23 @@ function Play({
     <div className="stack play-stage">
       <section className="card stack game-top-card">
         {improved ? <>
-          <div className="turn-context"><span className="pill">Round {snapshot.game.round_number} · {getRoundName(snapshot.game.round_number)}</span><h2>{activePlayer?.name ?? "Next player"} <span className="muted">· {snapshot.teams.find((team) => team.id === snapshot.game.current_team_id)?.name}</span></h2><p className="muted tiny">{getRoundSummary(snapshot.game.round_number)}</p></div>
+          <div className="turn-context"><span className="pill">Round {snapshot.game.round_number} · {getRoundName(snapshot.game.round_number)}</span><h2><span>{activePlayer?.name ?? "Next player"} is up</span> <span className="muted">· {snapshot.teams.find((team) => team.id === snapshot.game.current_team_id)?.name}</span></h2><p className="muted tiny">{getRoundSummary(snapshot.game.round_number)}</p></div>
           <div className="turn-progress" aria-label="Turn progress"><span><strong>{snapshot.prompts.filter((prompt) => prompt.status !== "correct").length}</strong> cards left</span><span><strong>{snapshot.activeTurn?.correct_count ?? 0}</strong> correct this turn</span></div>
         </> : null}
         {snapshot.game.phase === "ready" ? (
-          <div className={snapshot.game.round_number > 1 ? "ready-panel round-transition stack" : "ready-panel stack"}>
-            {snapshot.game.round_number > 1 ? (
+          <div className={showRoundIntro ? "ready-panel round-transition stack" : "ready-panel stack"}>
+            {showRoundIntro ? (
               <>
                 <span className="pill">Round {snapshot.game.round_number - 1} complete</span>
                 <h2>Next up: {getRoundName(snapshot.game.round_number)}</h2>
-                <p className="muted">{getRoundSummary(snapshot.game.round_number)}</p>
+                {!improved && <p className="muted">{getRoundSummary(snapshot.game.round_number)}</p>}
               </>
             ) : null}
-            {secondsLeft <= 0 ? <div className="stack"><p className="muted" role="status">Time is up. Passing to the next player…</p>{expiryAttempts.current.count >= 3 ? <button className="button secondary" onClick={() => { expiryAttempts.current.count = 0; expiryAttempts.current.nextAt = 0; setNow(Date.now()); }}>Retry turn handoff</button> : null}</div> : null}
             <p className="muted tiny">
               {isController
                 ? passAndPlay
-                  ? `Pass the phone to ${activePlayer?.name ?? "the active player"}, then tap Ready.`
-                  : "Tap ready when your team is listening."
+                  ? `Pass the phone to ${activePlayer?.name ?? "the active player"}. Tap Ready to start the ${snapshot.game.turn_duration_seconds}-second timer.`
+                  : `You’re giving clues. Tap Ready to start the ${snapshot.game.turn_duration_seconds}-second timer.`
                 : `Waiting for ${activePlayer?.name ?? "the active player"} to start.`}
             </p>
             {isController ? (
@@ -2106,8 +2079,9 @@ function Play({
         ) : null}
         {isTurnRunning ? (
           <>
+            {secondsLeft <= 0 ? <div className="stack"><p className="muted" role="status">Time is up. Passing to the next player…</p>{expiryAttempts.current.count >= 3 ? <button className="button secondary" onClick={() => { expiryAttempts.current.count = 0; expiryAttempts.current.nextAt = 0; setNow(Date.now()); }}>Retry turn handoff</button> : null}</div> : null}
             <div className="turn-focus">
-              <div className="prompt">{isController ? currentPrompt?.text ?? "No prompt" : "Waiting..."}</div>
+              <div className="prompt" aria-live="polite">{isController ? currentPrompt?.text ?? "Loading card…" : `${activePlayer?.name ?? "The clue giver"} is giving clues`}</div>
               <div className={secondsLeft <= 10 ? "timer urgent" : "timer"} aria-label={`${secondsLeft} seconds remaining`}>
                 {secondsLeft}s
               </div>
@@ -2117,9 +2091,8 @@ function Play({
                 ? passAndPlay
                   ? `${activePlayer?.name ?? "Active player"} is holding the phone. No peeking from the team.`
                   : "Show this screen to no one."
-                : "Wait for your turn."}
+                : me.team_id === snapshot.game.current_team_id ? "Your team is guessing. Call out your answers!" : "The other team is guessing."}
             </p>
-            {isController && currentPrompt?.description ? <p className="card-note">{currentPrompt.description}</p> : null}
           </>
         ) : null}
         {isController && isTurnRunning ? (
@@ -2150,6 +2123,7 @@ function Play({
                 This is the last {promptLabel}. Mark it correct or end the turn.
               </p>
             ) : null}
+            {isHost && improved && <button className="button secondary" disabled={busy} onClick={onPause}>Pause</button>}
             <div className="end-turn-panel">
               {confirmingEndTurn ? (
                 <div className="end-turn-confirm">
@@ -2178,11 +2152,12 @@ function Play({
             </div>
           </div>
         ) : null}
+        {isController && isTurnRunning && currentPrompt?.description && <p className="card-note">{currentPrompt.description}</p>}
         <div className="round-meta play-details">
           {!improved ? <span>Round {snapshot.game.round_number}: {getRoundName(snapshot.game.round_number)}</span> : null}
           <span>Turn {snapshot.game.turn_number}</span>
-          <span>{snapshot.game.turn_duration_seconds}s timer</span>
-          <span>{activePlayer?.name ?? "Someone"} is up</span>
+          {!improved && <span>{snapshot.game.turn_duration_seconds}s timer</span>}
+          {!improved && <span>{activePlayer?.name ?? "Someone"} is up</span>}
         </div>
       </section>
       <Scoreboard snapshot={snapshot} />
@@ -2194,6 +2169,7 @@ function Play({
           canUndo={Boolean(snapshot.latestUndoableEvent)}
           isPaused={isPaused}
           isTurnRunning={isTurnRunning}
+          pauseByCard={improved && isTurnRunning && isController}
           onFinishGame={onFinishGame}
           onPause={onPause}
           onRedoLastFive={onRedoLastFive}
@@ -2215,6 +2191,7 @@ function HostPlayControls({
   canUndo,
   isPaused,
   isTurnRunning,
+  pauseByCard,
   onFinishGame,
   onPause,
   onRedoLastFive,
@@ -2230,6 +2207,7 @@ function HostPlayControls({
   canUndo: boolean;
   isPaused: boolean;
   isTurnRunning: boolean;
+  pauseByCard: boolean;
   onFinishGame: () => void;
   onPause: () => void;
   onRedoLastFive: () => void;
@@ -2271,7 +2249,7 @@ function HostPlayControls({
       </div>
       <div className="button-row">
         <button className="button warn" disabled={busy} onClick={onResetToLobby}>
-          Reset lobby
+          Return to lobby
         </button>
         <button className="button danger" disabled={busy} onClick={onFinishGame}>
           End game
@@ -2283,7 +2261,7 @@ function HostPlayControls({
     <section className="host-play-controls stack">
       <h2>Host controls</h2>
       <div className="button-row">
-        {isPaused ? (
+        {pauseByCard ? null : isPaused ? (
           <button className="button accent" disabled={busy} onClick={onResume}>Resume</button>
         ) : (
           <button className="button secondary" disabled={busy || !isTurnRunning} onClick={onPause}>Pause</button>

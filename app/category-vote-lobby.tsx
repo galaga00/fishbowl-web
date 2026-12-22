@@ -15,9 +15,17 @@ export function CategoryVoteLobby({ snapshot, me, busy, roster, onStartVoting, o
   const teamReady = snapshot.players.every((player) => player.team_id);
   return <div className="stack voting-lobby">
     {vote ? <VotingPanel key={`${vote.id}:${vote.round}:${vote.status}`} vote={vote} expectedPlayers={snapshot.game.expected_players} playerCount={snapshot.players.length} cardCount={snapshot.game.vote_card_count ?? 40} isHost={me.is_host} busy={busy} onStart={onStartVoting} onVote={onVote} onClose={onCloseRound} /> : <p role="status">Loading category vote…</p>}
+    {me.is_host ? <section className="card stack">
+      <h2>Host controls</h2>
+      <p className="muted">{complete ? "The secret bowl is ready. Start when everyone is ready to play." : "Finish voting to fill the bowl, then start the game."}</p>
+      {!teamReady ? <p className="notice">Everyone needs a team before the game starts.</p> : null}
+      {complete && <button className="button accent" disabled={busy || !teamReady} onClick={onStartGame}>Start game</button>}
+      <button className="button secondary" disabled={busy || vote?.status === "voting"} onClick={onEditSetup}>Edit setup</button>
+      {vote?.status === "voting" ? <p className="muted tiny">Setup is locked while voting is underway.</p> : null}
+    </section> : complete ? <p className="task-callout success" role="status">Waiting for the host to start the game.</p> : null}
     <section className="card stack">
       <h2>Lobby</h2>
-      <p className="muted">{snapshot.players.length} players joined{snapshot.game.expected_players ? ` · ${snapshot.game.expected_players} expected` : ""}. Everyone uses their own phone.</p>
+      <p className="muted">{snapshot.players.length} {snapshot.players.length === 1 ? "player" : "players"} joined{snapshot.game.expected_players ? ` · ${snapshot.game.expected_players} expected` : ""}. Everyone uses their own phone.</p>
       {roster}
       {snapshot.game.team_assignment_mode === "choose" ? <div className="field">
         <label htmlFor="vote-team">Your team</label>
@@ -27,19 +35,14 @@ export function CategoryVoteLobby({ snapshot, me, busy, roster, onStartVoting, o
         </select>
       </div> : null}
     </section>
-    <form className="card stack" onSubmit={(event) => { event.preventDefault(); onRename(name); }}>
-      <label htmlFor="vote-name">Your name</label>
-      <input id="vote-name" className="input" value={name} maxLength={60} onChange={(event) => setName(event.target.value)} />
-      <button className="button secondary" disabled={busy || !name.trim() || name.trim() === me.name}>Save name</button>
-    </form>
-    {me.is_host ? <section className="card stack">
-      <h2>Host controls</h2>
-      <p className="muted">{complete ? "The secret bowl is ready. Start when everyone is ready to play." : "Finish voting to fill the bowl, then start the game."}</p>
-      {!teamReady ? <p className="notice">Everyone needs a team before the game starts.</p> : null}
-      <button className="button accent" disabled={busy || !complete || !teamReady} onClick={onStartGame}>Start game</button>
-      <button className="button secondary" disabled={busy || vote?.status === "voting"} onClick={onEditSetup}>Edit setup</button>
-      {vote?.status === "voting" ? <p className="muted tiny">Setup is locked while voting is underway.</p> : null}
-    </section> : complete ? <p className="notice" role="status">Waiting for the host to start the game.</p> : null}
+    <details className="card rename-player">
+      <summary>Edit your name · {me.name}</summary>
+      <form className="stack" onSubmit={(event) => { event.preventDefault(); onRename(name); }}>
+        <label htmlFor="vote-name">Your name</label>
+        <input id="vote-name" className="input" value={name} maxLength={60} onChange={(event) => setName(event.target.value)} />
+        <button className="button secondary" disabled={busy || !name.trim() || name.trim() === me.name}>Save name</button>
+      </form>
+    </details>
   </div>;
 }
 
@@ -55,7 +58,7 @@ function VotingPanel({ vote, expectedPlayers, playerCount, cardCount, isHost, bu
     <p>Everyone picks from the same three random categories, once per round. One category wins each round. The results stay secret.</p>
     <p className="muted">{vote.totalRounds} voting {vote.totalRounds === 1 ? "round" : "rounds"} · {cardCount} built-in cards · Same bowl for all three game rounds.</p>
     {isHost ? <>
-      <p className="notice">Let everyone join before starting the vote. New players can join again once the bowl is ready.</p>
+      <p className="task-callout">Let everyone join before starting the vote. New players can join again once the bowl is ready.</p>
       <button className="button accent" disabled={busy || playerCount < 2} onClick={() => { if (expectedPlayers && playerCount < expectedPlayers) setConfirming(true); else onStart(); }}>Start category vote</button>
       {playerCount < 2 ? <p className="muted">Waiting for another player to join.</p> : null}
       {confirming ? <div className="confirmation-panel stack" role="alertdialog" aria-label="Start voting with fewer players?">

@@ -90,7 +90,7 @@ test("quick start completes all three rounds and offers a fresh rematch", async 
   expect(finished.teams.reduce((score, team) => score + team.score, 0)).toBe(60);
   expect(finished.game.finish_reason).toBe("completed");
   await page.getByRole("button", { name: "Play again · fresh bowl" }).click();
-  await page.getByRole("button", { name: "Prepare new game" }).click();
+  await page.getByRole("button", { name: "Start rematch" }).click();
   await expect(page.getByRole("heading", { name: "Lobby", exact: true })).toBeVisible();
   const fresh = await loadSeededSnapshot(gameId);
   expect(fresh.game.game_version).toBe("v2");

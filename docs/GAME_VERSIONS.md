@@ -1,6 +1,6 @@
 # Game versions
 
-After Create Game, the host can open Change in the Version panel. V2 — Improved is the default for new rooms. V1 — Original restores the presentation from `b3d9481`, with current safety and reliability fixes. Choosing a version preserves the room, code, custom setup entries, and Quick Start draft. Unsaved form drafts are not persisted across a page reload.
+After Create Game, the host can select Change version below setup. V2 — Improved is the default for new rooms. V1 — Original restores the presentation from `b3d9481`, with current safety and reliability fixes. Choosing a version preserves the room, code, custom setup entries, and Quick Start draft. Unsaved form drafts are not persisted across a page reload.
 
 | Behavior | V1 | V2 |
 | --- | --- | --- |
@@ -12,9 +12,17 @@ After Create Game, the host can open Change in the Version panel. V2 — Improve
 
 Both use the same protected game engine: session authorization, private cards, authoritative deadlines, pause/recovery, capacity validation, inline errors/confirmations, and accurate results. These are presentation variations, not isolated historical runtimes. Git backup branches remain the full-code recovery path.
 
+## New groups and rematches
+
+- **Create Game** on Home and **New group** in a room both create a new host session with a different room code. The new room starts in V2 setup with only the host. The old roster, submissions and scores stay in their original room. Back opens the previous room in the same browser. Use the LAN address when hosting from a local computer so other phones can scan the invite.
+- Switching from a lobby, ready screen, active turn or paused turn asks first. An active timer continues. Pause first to preserve the remaining time. Results offer a direct New group button.
+- For the same group, V2 offers a fresh bowl or the same bowl. Both reuse the room and reset scores. V1 retains its same-bowl reset. Returning to the lobby during play also keeps the roster.
+- Home shows the code and phase of the last verified room on this browser. Completed games say View last game. A missing room or invalid seat does not block creating a game.
+- Production migration, session security and turn timing are unchanged. The new-group controls need no new API, database fields or scheduled work. Browser coverage lives in `tests/e2e/new-group.spec.ts` for both Chromium and WebKit.
+
 ## V2 setup choices
 
-During initial setup, the host chooses Quick game or Custom game beneath the version selector. Neither is selected initially. Quick game opens the existing Classic, Quick, and Family presets; Custom game opens the full wizard with written prompts, category prompts, deck drafting, teams, and timer settings. Both choices remain visible while configuring the room.
+During initial setup, the host chooses Quick game or Custom game above the version selector. Neither is selected initially. Quick game opens the existing Classic, Quick, and Family presets; Custom game opens the full wizard with written prompts, category prompts, deck drafting, teams, and timer settings. Both choices remain visible while configuring the room.
 
 Switching paths or versions preserves each form's entries and the wizard step within the page. Inactive forms stay mounted but hidden from view and keyboard navigation. Choice controls are disabled during saves and starts. Reloading initial setup returns to the chooser; unsaved drafts keep their existing non-persistent behavior. Editing setup from the lobby opens the populated custom wizard directly. These choices are local UI state, not a new room setting.
 
